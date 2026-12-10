@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { after, before, test } from "node:test";
+
+process.env.PORT = "0";
+process.env.PRODUCER_PASSWORD = "producer-test";
+process.env.UNDERWRITER_PASSWORD = "underwriter-test";
+const { server } = await import("../server.mjs");
+after(() => new Promise((resolve) => server.close(resolve)));
+if (!server.listening) await once(server, "listening");
+const base = `http://localhost:${server.address().port}/api`;
+
+async function request(method, path, cookie, data, expected = 200) {
+  const response = await fetch(base + path, {
+    method, headers: { ...(cookie && { cookie }), ...(data && { "content-type": "application/json" }) },
+    body: data && JSON.stringify(data),
+  });
+  const json = await response.json();
+  assert.equal(response.status, expected, `${method} ${path}: ${JSON.stringify(json)}`);
+  return { json, cookie: response.headers.get("set-cookie")?.split(";")[0] };
+}
+
+let producer, underwriter;
+before(async () => {
+  producer = (await request("POST", "/login", null, { username: "qa-producer", password: "producer-test" })).cookie;
+  underwriter = (await request("POST", "/login", null, { username: "qa-underwriter", password: "underwriter-test" })).cookie;
+});
+const create = async () => (await request("POST", "/submissions", producer, undefined, 201)).json;
+const add = async (notes, as, text, visibility) => (await request("POST", notes, as, { text, visibility }, 201)).json.note;
+
+test("submission views and paged note responses only disclose visible notes", async () => {
+  const { id } = await create();
+  const submission = `/submissions/${id}`;
+  const notes = `${submission}/notes`;
+  await request("GET", notes, null, undefined, 401);
+  await request("POST", notes, producer, { text: "private", visibility: "internal" }, 403);
+  const shared = await add(notes, producer, "  <b>Literal</b>\nSecond line  ");
+  const internal = await add(notes, underwriter, "Internal decision", "internal");
+  assert.equal(shared.text, "<b>Literal</b>\nSecond line");
+  assert.equal(shared.author, "Pat Producer");
+  assert.equal(shared.role, "producer");
+  assert.match(shared.createdAt, /Z$/);
+  const a = (await request("GET", notes, producer)).json;
+  const b = (await request("GET", notes, underwriter)).json;
+  assert.deepEqual(a.notes.map((n) => n.id), [shared.id]);
+  assert.deepEqual(b.notes.map((n) => n.id), [internal.id, shared.id]);
+  assert.equal(a.noteCount, 1);
+  assert.equal(b.noteCount, 2);
+  for (const [as, count] of [[producer, 1], [underwriter, 2]]) {
+    const view = (await request("GET", submission, as)).json;
+    assert.equal(view.noteCount, count);
+    assert.equal(view.notes, undefined);
+    assert.equal((await request("GET", "/submissions", as)).json.find((s) => s.id === id).noteCount, count);
+  }
+  await request("GET", `${notes}/${internal.id}/history`, producer, undefined, 404);
+  await request("GET", `${notes}?before=${internal.id}`, producer, undefined, 404);
+  await request("DELETE", `${notes}/${internal.id}`, producer, undefined, 404);
+});
+
+test("validation, author and role permissions, history, and deletion records", async (t) => {
+  const notes = `/submissions/${(await create()).id}/notes`;
+  const other = `/submissions/${(await create()).id}/notes`;
+  for (const [text, error] of [["   ", "Enter a note"], ["x".repeat(1001), "Notes can be at most 1,000 characters"]]) {
+    assert.equal((await request("POST", notes, producer, { text }, 400)).json.error, error);
+  }
+  assert.equal((await request("GET", notes, producer)).json.noteCount, 0);
+  const a = await add(notes, producer, "x".repeat(1000));
+  const b = await add(notes, underwriter, "Underwriter's shared note");
+  await request("PUT", `${other}/${a.id}`, producer, { text: "Wrong submission" }, 404);
+  await request("PUT", `${notes}/${a.id}`, underwriter, { text: "Not the author" }, 403);
+  await request("DELETE", `${notes}/${b.id}`, producer, undefined, 403);
+  await request("PUT", `${notes}/${a.id}`, producer, { text: " ", visibility: "internal" }, 400);
+  const edited = (await request("PUT", `${notes}/${a.id}`, producer, { text: "Edited" })).json.note;
+  assert.equal(edited.text, "Edited");
+  assert.match(edited.editedAt, /Z$/);
+  assert.equal(edited.hasHistory, false);
+  await request("GET", `${notes}/${a.id}/history`, producer, undefined, 403);
+  assert.deepEqual((await request("GET", `${notes}/${a.id}/history`, underwriter)).json, [{ text: a.text, at: a.createdAt }]);
+  await request("DELETE", `${notes}/${(await add(notes, producer, "Delete my own note")).id}`, producer);
+  t.mock.method(Date, "now", () => Date.parse(a.createdAt) + 15 * 60 * 1000 + 1000);
+  await request("PUT", `${notes}/${a.id}`, producer, { text: "Too late" }, 403);
+  await request("DELETE", `${notes}/${a.id}`, producer, undefined, 403);
+  const stale = (await request("GET", notes, producer)).json.notes.find((n) => n.id === a.id);
+  assert.equal(stale.text, "Edited");
+  assert.equal(stale.canEdit, false);
+  assert.equal(stale.canDelete, false);
+  const deleted = (await request("DELETE", `${notes}/${a.id}`, underwriter)).json;
+  assert.equal(deleted.noteCount, 1);
+  assert.equal(deleted.note.deleted.by, "Uma Underwriter");
+  assert.equal(deleted.note.text, undefined);
+  await request("GET", `${notes}/${a.id}/history`, underwriter, undefined, 404);
+  const listed = (await request("GET", notes, producer)).json;
+  assert.deepEqual(listed.notes.find((n) => n.id === a.id), deleted.note);
+});
+
+test("cursor paging loads older notes without skipping when another note is added", async () => {
+  const notes = `/submissions/${(await create()).id}/notes`;
+  const original = await add(notes, producer, "first");
+  for (let i = 0; i < 50; i++) await add(notes, producer, `Note ${i}`);
+  const first = (await request("GET", notes, producer)).json;
+  assert.equal(first.noteCount, 51);
+  assert.equal(first.notes.length, 50);
+  assert.equal(first.notes[0].text, "Note 49");
+  await add(notes, producer, "just added");
+  const second = (await request("GET", `${notes}?before=${first.next}`, producer)).json;
+  assert.deepEqual(second.notes.map((n) => n.id), [original.id]);
+  assert.equal(second.next, null);
+  assert.equal(second.noteCount, 52);
+});
+
+test("binding freezes existing and new notes for editing and deletion, but still allows adding", async () => {
+  const L = await import("../public/logic.mjs");
+  const submission = `/submissions/${(await create()).id}`;
+  const notes = `${submission}/notes`;
+  const existing = await add(notes, underwriter, "Before binding");
+  const date = L.todayIso();
+  const address = { street: "10 Main St", city: "Austin", state: "TX", zip: "78701" };
+  const values = {
+    applicant: { ...address, namedInsured: "Test Office", entityType: "Sole proprietor", yearsInBusiness: "10", description: "Professional office operations" },
+    ownership: { owners: [{ name: "Test Owner", title: "Owner", pct: "100" }] },
+    terms: { effectiveDate: date, primaryState: "TX", includeWc: "No" },
+    locations: { locations: [{ ...address, occupancy: "Office" }] },
+    buildings: { buildings: [{ location: "1", limit: "500000", construction: "Joisted masonry", yearBuilt: "2010", stories: "1", sqft: "1500" }] },
+    protection: { protection: [{ protectionClass: "4", sprinklered: true, alarm: "Central station", hydrantFeet: "100" }] },
+    bpp: { bpp: [{ limit: "0", stockPct: "0", equipmentPct: "0", furniturePct: "0" }] },
+    businessIncome: { netIncome: "0", continuingExpenses: "0", limit: "0" },
+    glClasses: { classes: [{ location: "1", classCode: "41650", exposure: "1500" }] },
+    forms: { terrorism: "Reject" },
+    producer: { agency: "Test Agency", agencyCode: "LM-12345", license: "1234", licenseState: "TX", email: "producer@example.test" },
+    bindConditions: { bindDate: date, signer: "Test Owner" },
+  };
+  let state;
+  for (const screen of L.SCREENS.filter((s) => s.key !== "workersComp")) {
+    if (screen.key === "bind") await request("POST", `${submission}/quote`, underwriter);
+    for (const section of screen.sections.filter((s) => !s.auto)) {
+      const defaults = Object.fromEntries(section.fields.map((f) => [f.key, f.default ?? (f.type === "checkbox" ? true : f.options?.[0]?.value === "Yes" ? "No" : "")]));
+      if (section.key === "glEndorsements") Object.assign(defaults, { ebl: false, liquor: false });
+      state = (await request("PUT", `${submission}/sections/${section.key}`, underwriter, { values: { ...defaults, ...values[section.key] } })).json;
+      assert.deepEqual(state.sections[section.key].errors, [], section.key);
+    }
+  }
+  for (const referral of state.referrals) await request("POST", `${submission}/referrals/${referral.id}/approve`, underwriter, {});
+  await request("POST", `${submission}/bind`, underwriter);
+  await request("PUT", `${notes}/${existing.id}`, underwriter, { text: "Cannot edit" }, 403);
+  await request("DELETE", `${notes}/${existing.id}`, underwriter, undefined, 403);
+  const added = await add(notes, producer, "After binding");
+  assert.equal(added.canEdit, false);
+  assert.equal(added.canDelete, false);
+  await request("PUT", `${notes}/${added.id}`, producer, { text: "Cannot edit" }, 403);
+  await request("DELETE", `${notes}/${added.id}`, producer, undefined, 403);
+  assert.deepEqual((await request("GET", notes, producer)).json.notes.map((n) => n.text), [added.text, existing.text]);
+});
