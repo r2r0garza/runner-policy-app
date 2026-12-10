@@ -15,11 +15,33 @@ const sessions = new Map(); // sid -> username
 const submissions = new Map(); // id -> submission
 let nextNumber = 1001;
 
-const view = (s) => {
+const underwriter = (user) => user.role === "underwriter";
+const canSeeNote = (note, user) => note.visibility === "shared" || underwriter(user);
+const noteCount = (s, user) => s.notes.reduce((count, note) => count + Number(!note.deleted && canSeeNote(note, user)), 0);
+function validateNote(input) {
+  const text = typeof input?.text === "string" ? input.text.trim() : "";
+  return { text, error: !text ? "Enter a note" : text.length > 1000 ? "Notes can be at most 1,000 characters" : null };
+}
+const noteWindow = 15 * 60 * 1000;
+const ownRecentNote = (note, user) => note.username === user.username && Date.now() < Date.parse(note.createdAt) + noteWindow;
+function noteView(s, note, user) {
+  const { id, author, role, visibility, createdAt, editedAt, text, deleted, history } = note;
+  if (deleted) return { id, author, role, visibility, createdAt, deleted };
+  const canEdit = !s.policy && ownRecentNote(note, user);
+  return { id, author, role, visibility, createdAt, editedAt, text, canEdit,
+    canDelete: !s.policy && (underwriter(user) || canEdit),
+    ...(canEdit ? { editableUntil: new Date(Date.parse(createdAt) + noteWindow).toISOString() } : {}),
+    hasHistory: underwriter(user) && history.length > 0 };
+}
+
+const submissionStatus = (s) => s.policy ? "Bound" : L.quoteCurrent(s) ? "Quoted" : "Draft";
+const view = (s, user) => {
   const ev = L.evaluate(s);
+  const { notes, ...submission } = s;
   return {
-    ...s,
-    status: s.policy ? "Bound" : L.quoteCurrent(s) ? "Quoted" : "Draft",
+    ...submission,
+    noteCount: noteCount(s, user),
+    status: submissionStatus(s),
     screens: ev.screens,
     sections: Object.fromEntries(Object.entries(ev.sections).map(([k, x]) => [k, { ...x, errors: x.errors.map(([path, message]) => ({ path, message })) }])),
     referrals: ev.rating.referrals.map((r) => ({ ...r, approval: s.approvals[r.id] ?? null })),
@@ -41,10 +63,10 @@ function clean(section, input, prev, role) {
 const scalar = (fd, v) =>
   fd.type === "checkbox" ? v === true : fd.type === "checkboxes" ? (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []) : typeof v === "string" ? v.slice(0, 2000) : v == null ? "" : String(v);
 
-const STATIC = { "/app.js": "text/javascript", "/logic.mjs": "text/javascript", "/styles.css": "text/css" };
+const STATIC = { "/app.js": "text/javascript", "/notes.js": "text/javascript", "/logic.mjs": "text/javascript", "/styles.css": "text/css" };
 const body = async (req) => { let s = ""; for await (const c of req) s += c; try { return JSON.parse(s || "{}"); } catch { return {}; } };
 
-createServer(async (req, res) => {
+export const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
   const send = (code, data, type = "application/json", headers = {}) => {
@@ -77,20 +99,69 @@ createServer(async (req, res) => {
 
     if (p === "/api/submissions" && req.method === "GET") {
       return send(200, [...submissions.values()].reverse().map((s) => {
-        const v = view(s);
-        return { id: s.id, number: s.number, namedInsured: s.data.applicant?.namedInsured || "(untitled)", status: v.status, premium: s.quote?.totalPremium ?? null, updatedAt: s.updatedAt, policyNumber: s.policy?.number ?? null };
+        return { id: s.id, number: s.number, namedInsured: s.data.applicant?.namedInsured || "(untitled)", status: submissionStatus(s), noteCount: noteCount(s, user), premium: s.quote?.totalPremium ?? null, updatedAt: s.updatedAt, policyNumber: s.policy?.number ?? null };
       }));
     }
     if (p === "/api/submissions" && req.method === "POST") {
-      const s = { id: randomUUID(), number: `SUB-${nextNumber++}`, createdBy: username, data: {}, approvals: {}, quote: null, policy: null, updatedAt: new Date().toISOString() };
+      const s = { id: randomUUID(), number: `SUB-${nextNumber++}`, createdBy: username, data: {}, approvals: {}, notes: [], quote: null, policy: null, updatedAt: new Date().toISOString() };
       submissions.set(s.id, s);
-      return send(201, view(s));
+      return send(201, view(s, user));
     }
     const m = /^\/api\/submissions\/([\w-]+)(\/.*)?$/.exec(p);
     const s = m && submissions.get(m[1]);
     if (!s) return fail(404, "No such submission");
     const rest = m[2] ?? "";
-    if (req.method === "GET" && rest === "") return send(200, view(s));
+    if (req.method === "GET" && rest === "") return send(200, view(s, user));
+    if (rest === "/notes" && req.method === "GET") {
+      const cursor = url.searchParams.get("before");
+      const start = cursor ? s.notes.findIndex((n) => n.id === cursor && canSeeNote(n, user)) : s.notes.length;
+      if (start < 0) return fail(404, "No such note");
+      const notes = [];
+      for (let i = start - 1; i >= 0 && notes.length < 51; i--) {
+        if (canSeeNote(s.notes[i], user)) notes.push(s.notes[i]);
+      }
+      const page = notes.slice(0, 50);
+      return send(200, { notes: page.map((n) => noteView(s, n, user)), noteCount: noteCount(s, user), next: notes.length > 50 ? page.at(-1).id : null });
+    }
+    if (rest === "/notes" && req.method === "POST") {
+      const input = await body(req);
+      const visibility = input?.visibility ?? "shared";
+      if (visibility === "internal" && !underwriter(user)) return fail(403, "Only underwriters can add internal notes");
+      if (!["shared", "internal"].includes(visibility)) return fail(400, "Choose a visibility");
+      const { text, error } = validateNote(input);
+      if (error) return fail(400, error);
+      const note = { id: randomUUID(), username, author: user.name, role: user.role, visibility, text,
+        createdAt: new Date().toISOString(), editedAt: null, history: [] };
+      s.notes.push(note);
+      return send(201, { note: noteView(s, note, user), noteCount: noteCount(s, user) });
+    }
+    const nm = /^\/notes\/([\w-]+)(\/history)?$/.exec(rest);
+    if (nm) {
+      const input = req.method === "PUT" ? await body(req) : null;
+      const note = s.notes.find((n) => n.id === nm[1]);
+      if (!note || !canSeeNote(note, user)) return fail(404, "No such note");
+      if (nm[2] && req.method === "GET") {
+        if (!underwriter(user)) return fail(403, "Only underwriters can see note history");
+        if (note.deleted) return fail(404, "No such note");
+        return send(200, note.history);
+      }
+      if (!nm[2] && (req.method === "PUT" || req.method === "DELETE")) {
+        const deleting = req.method === "DELETE";
+        if (s.policy || note.deleted || !(ownRecentNote(note, user) || (deleting && underwriter(user)))) {
+          return fail(403, `You cannot ${deleting ? "delete" : "edit"} this note`);
+        }
+        if (deleting) note.deleted = { by: user.name, at: new Date().toISOString() };
+        else {
+          const { text, error } = validateNote(input);
+          if (error) return fail(400, error);
+          note.history.unshift({ text: note.text, at: note.editedAt ?? note.createdAt });
+          note.text = text;
+          note.editedAt = new Date().toISOString();
+        }
+        return send(200, { note: noteView(s, note, user), noteCount: noteCount(s, user) });
+      }
+      return fail(404, "Not found");
+    }
     if (s.policy && req.method !== "GET") return fail(409, `Policy ${s.policy.number} is bound; the submission can no longer change`);
 
     const sm = /^\/sections\/(\w+)$/.exec(rest);
@@ -101,7 +172,7 @@ createServer(async (req, res) => {
       if (!screen.accessible) return fail(409, `${screen.title} is locked until the earlier steps are complete`);
       s.data[section.key] = clean(section, (await body(req)).values, s.data[section.key], user.role);
       s.updatedAt = new Date().toISOString();
-      return send(200, view(s));
+      return send(200, view(s, user));
     }
     if (req.method === "POST" && rest === "/quote") {
       const ev = L.evaluate(s);
@@ -110,7 +181,7 @@ createServer(async (req, res) => {
       const r = ev.rating;
       s.quote = { number: `Q-${s.number.slice(4)}-${Date.now().toString().slice(-5)}`, at: new Date().toISOString(), by: username, basis: L.quoteBasis(s), totalPremium: r.totalPremium, totalPayable: r.totalPayable };
       s.updatedAt = s.quote.at;
-      return send(200, view(s));
+      return send(200, view(s, user));
     }
     const am = /^\/referrals\/([\w-]+)\/approve$/.exec(rest);
     if (req.method === "POST" && am) {
@@ -120,14 +191,14 @@ createServer(async (req, res) => {
       if (!ev.rating.referrals.some((r) => r.id === am[1])) return fail(404, "No such referral");
       const { note } = await body(req);
       s.approvals[am[1]] = { by: user.name, at: new Date().toISOString(), note: typeof note === "string" ? note.slice(0, 500) : "" };
-      return send(200, view(s));
+      return send(200, view(s, user));
     }
     if (req.method === "POST" && rest === "/bind") {
       const blockers = L.bindBlockers(s);
       if (blockers.length) return fail(409, `Cannot bind: ${blockers.join("; ")}`);
       s.policy = { number: `${globalThis.BREAK === "policy-number-prefix" ? "POL" : "LMP"}-${String(Math.floor(Math.random() * 9e6) + 1e6)}`, at: new Date().toISOString(), by: user.name };
       s.updatedAt = s.policy.at;
-      return send(200, view(s));
+      return send(200, view(s, user));
     }
     return fail(404, "Not found");
   } catch (e) {

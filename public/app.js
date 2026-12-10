@@ -1,5 +1,6 @@
 // Larkspur Mutual workbench UI: renders every tab from the field definitions in logic.mjs.
 import * as L from "/logic.mjs";
+import { openNotes } from "/notes.js";
 
 const root = document.getElementById("app");
 let me = null;
@@ -31,6 +32,7 @@ async function start() {
 }
 
 function renderLogin(error = "") {
+  sub = null;
   document.title = "Sign in – Larkspur Mutual";
   root.innerHTML = `<main class="login"><h1>Larkspur Mutual</h1><h2>Sign in to the commercial package workbench</h2>
   <form id="login"><label for="username">Username</label><input id="username" autocomplete="username">
@@ -85,8 +87,8 @@ async function renderList(notice = "") {
   document.title = "Submissions – Larkspur Mutual";
   root.innerHTML = `${header()}<main><h1>Submissions</h1>${notice ? `<p role="alert">${esc(notice)}</p>` : ""}
   <p><button type="button" id="new">New submission</button></p>
-  ${list.length ? `<table class="grid"><caption class="sr-only">Submissions</caption><thead><tr><th scope="col">Submission</th><th scope="col">Named insured</th><th scope="col">Status</th><th scope="col">Premium</th><th scope="col">Policy</th><th scope="col">Updated</th></tr></thead><tbody>
-  ${list.map((s) => `<tr><td><a href="/submissions/${s.id}" data-link>${s.number}</a></td><td>${esc(s.namedInsured)}</td><td>${s.status}</td><td>${s.premium == null ? "—" : L.fmtMoney(s.premium, true)}</td><td>${s.policyNumber ?? "—"}</td><td>${new Date(s.updatedAt).toLocaleString("en-US")}</td></tr>`).join("")}
+  ${list.length ? `<table class="grid"><caption class="sr-only">Submissions</caption><thead><tr><th scope="col">Submission</th><th scope="col">Named insured</th><th scope="col">Status</th><th scope="col">Premium</th><th scope="col">Policy</th><th scope="col">Notes</th><th scope="col">Updated</th></tr></thead><tbody>
+  ${list.map((s) => `<tr><td><a href="/submissions/${s.id}" data-link>${s.number}</a></td><td>${esc(s.namedInsured)}</td><td>${s.status}</td><td>${s.premium == null ? "—" : L.fmtMoney(s.premium, true)}</td><td>${s.policyNumber ?? "—"}</td><td>${s.noteCount}</td><td>${new Date(s.updatedAt).toLocaleString("en-US")}</td></tr>`).join("")}
   </tbody></table>` : `<p>No submissions yet.</p>`}</main>`;
   wireHeader();
   document.getElementById("new").addEventListener("click", async () => {
@@ -123,7 +125,8 @@ function renderSubmission(screen, section) {
   const locked = !stScreen.accessible;
   root.innerHTML = `${header()}<main class="workbench">
   <p class="crumbs"><a href="/" data-link>All submissions</a></p>
-  <h1>${sub.number}${name ? `: ${esc(name)}` : ""}</h1>
+  <div class="submission-heading"><h1>${sub.number}${name ? `: ${esc(name)}` : ""}</h1>
+  <button type="button" id="open-notes" class="secondary" aria-haspopup="dialog">Notes (${sub.noteCount})</button></div>
   <p class="status">Status: <strong>${sub.status}</strong>${sub.quote ? ` · Quote ${sub.quote.number}` : ""}${sub.policy ? ` · Policy ${sub.policy.number}` : ""}</p>
   <nav aria-label="Quote steps"><ol class="steps">${steps}</ol></nav>
   ${locked ? `<section class="panel"><h2>${esc(screen.title)}</h2><p role="alert">${stScreen.applies ? `${esc(screen.title)} is locked until the earlier steps are complete.` : `${esc(screen.title)} is not included in this submission.`}</p></section>` : `
@@ -135,6 +138,9 @@ function renderSubmission(screen, section) {
   <section role="tabpanel" id="panel" aria-labelledby="tab-${section.key}" class="panel"></section>`}
   </main>`;
   wireHeader();
+  const notesButton = document.getElementById("open-notes");
+  const submission = sub;
+  notesButton.addEventListener("click", () => openNotes(notesButton, submission, me, api, esc));
   if (!locked) renderPanel(screen, section);
 }
 
