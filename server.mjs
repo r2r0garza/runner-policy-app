@@ -99,7 +99,7 @@ export const server = createServer(async (req, res) => {
 
     if (p === "/api/submissions" && req.method === "GET") {
       return send(200, [...submissions.values()].reverse().map((s) => {
-        return { id: s.id, number: s.number, namedInsured: s.data.applicant?.namedInsured || "(untitled)", status: submissionStatus(s), noteCount: noteCount(s, user), premium: s.quote?.totalPremium ?? null, updatedAt: s.updatedAt, policyNumber: s.policy?.number ?? null };
+        return { id: s.id, number: s.number, namedInsured: s.data.applicant?.namedInsured || "(untitled)", status: submissionStatus(s), noteCount: noteCount(s, user), premium: s.policy?.endorsements[0]?.annualPremium ?? s.quote?.totalPremium ?? null, updatedAt: s.updatedAt, policyNumber: s.policy?.number ?? null };
       }));
     }
     if (p === "/api/submissions" && req.method === "POST") {
@@ -162,6 +162,23 @@ export const server = createServer(async (req, res) => {
       }
       return fail(404, "Not found");
     }
+    if (rest === "/endorsements" && req.method === "POST") {
+      if (!underwriter(user)) return fail(403, "Only underwriters can issue endorsements");
+      if (!s.policy) return fail(409, "Endorsements require a bound policy");
+      const input = await body(req);
+      const { errors, buildings, endorsement } = L.calculateEndorsement(s, input);
+      const [error] = Object.values(errors);
+      if (error) return send(400, { error, errors });
+      if (input.version !== undefined && input.version !== s.policy.endorsements.length) {
+        return fail(409, "The policy changed. Reload it before issuing an endorsement");
+      }
+      const at = new Date().toISOString();
+      const number = `${s.policy.number}-E${s.policy.endorsements.length + 1}`;
+      s.policy.endorsements.unshift({ ...endorsement, number, by: user.name, at });
+      s.data.buildings = { ...s.data.buildings, buildings };
+      s.updatedAt = at;
+      return send(201, view(s, user));
+    }
     if (s.policy && req.method !== "GET") return fail(409, `Policy ${s.policy.number} is bound; the submission can no longer change`);
 
     const sm = /^\/sections\/(\w+)$/.exec(rest);
@@ -170,7 +187,9 @@ export const server = createServer(async (req, res) => {
       if (!section || section.auto) return fail(404, "No such section");
       const screen = L.evaluate(s).screens.find((x) => x.key === section.screen.key);
       if (!screen.accessible) return fail(409, `${screen.title} is locked until the earlier steps are complete`);
-      s.data[section.key] = clean(section, (await body(req)).values, s.data[section.key], user.role);
+      const input = await body(req);
+      if (s.policy) return fail(409, `Policy ${s.policy.number} is bound; the submission can no longer change`);
+      s.data[section.key] = clean(section, input?.values, s.data[section.key], user.role);
       s.updatedAt = new Date().toISOString();
       return send(200, view(s, user));
     }
@@ -196,7 +215,7 @@ export const server = createServer(async (req, res) => {
     if (req.method === "POST" && rest === "/bind") {
       const blockers = L.bindBlockers(s);
       if (blockers.length) return fail(409, `Cannot bind: ${blockers.join("; ")}`);
-      s.policy = { number: `${globalThis.BREAK === "policy-number-prefix" ? "POL" : "LMP"}-${String(Math.floor(Math.random() * 9e6) + 1e6)}`, at: new Date().toISOString(), by: user.name };
+      s.policy = { number: `${globalThis.BREAK === "policy-number-prefix" ? "POL" : "LMP"}-${String(Math.floor(Math.random() * 9e6) + 1e6)}`, at: new Date().toISOString(), by: user.name, endorsements: [] };
       s.updatedAt = s.policy.at;
       return send(200, view(s, user));
     }

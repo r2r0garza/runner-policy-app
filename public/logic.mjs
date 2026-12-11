@@ -34,6 +34,7 @@ const addMonths = (s, n) => {
   return iso(t.getTime());
 };
 export const fmtDate = (s) => (Number.isNaN(parseIso(s)) ? "" : `${s.slice(5, 7)}/${s.slice(8, 10)}/${s.slice(0, 4)}`);
+const expirationDate = (terms) => addMonths(terms.effectiveDate, terms.term === "6 months" ? 6 : 12);
 
 // ---------- reference tables ----------
 const o = (...xs) => xs.map((x) => (typeof x === "string" ? { value: x, label: x } : x));
@@ -164,7 +165,7 @@ export const SCREENS = [
           if (t > today + 120 * 86_400_000) return [["effectiveDate", "Effective date can be at most 120 days ahead"]];
           return [];
         },
-        calc: (v) => [{ label: "Expiration date", value: v.effectiveDate && !Number.isNaN(parseIso(v.effectiveDate)) ? fmtDate(addMonths(v.effectiveDate, v.term === "6 months" ? 6 : 12)) : "—" }],
+        calc: (v) => [{ label: "Expiration date", value: v.effectiveDate && !Number.isNaN(parseIso(v.effectiveDate)) ? fmtDate(expirationDate(v)) : "—" }],
       },
       {
         key: "history", title: "Prior insurance and losses",
@@ -219,6 +220,17 @@ export const SCREENS = [
             ],
           }),
         ],
+        calc: (v, s) => {
+          if (!s.policy) return [];
+          const locations = locationOptions(s);
+          return [{ table: {
+            caption: "Current building limits", columns: ["Building", "Location", "Building limit"],
+            rows: rowsOf(s, "buildings", "buildings").map((b, i) => {
+              const limit = num(b.limit);
+              return [`Building ${i + 1}`, locations[Number(b.location) - 1]?.label ?? b.location, fmtMoney(limit, Number.isInteger(limit))];
+            }),
+          } }];
+        },
       },
       {
         key: "buildings", title: "Buildings",
@@ -787,6 +799,63 @@ export function rate(s) {
   return { property, liability, wc, scheduled, lines, totalPremium, taxes, commission, totalPayable, installments, referrals };
 }
 
+// Work in integer cents and round half away from zero so equivalent returns reverse charges.
+const roundRatio = (amount, divisor) => {
+  const rounded = Math.floor((Math.abs(amount) * 2 + divisor) / (2 * divisor));
+  return amount < 0 && rounded ? -rounded : rounded;
+};
+
+export function calculateEndorsement(s, input, today = todayIso()) {
+  const errors = {};
+  const { effectiveDate, limits, reason: rawReason } = input ?? {};
+  const terms = sec(s, "terms");
+  const expiration = expirationDate(terms);
+  const date = typeof effectiveDate === "string" ? parseIso(effectiveDate) : NaN;
+  if (Number.isNaN(date) || iso(date) !== effectiveDate || effectiveDate < today || effectiveDate < terms.effectiveDate || effectiveDate >= expiration) {
+    errors.effectiveDate = "Endorsement effective date must fall within the policy term and not be in the past";
+  }
+  const reason = typeof rawReason === "string" ? rawReason.trim() : "";
+  if (reason.length < 5 || reason.length > 500) errors.reason = "Reason must be 5 to 500 characters";
+
+  const current = rowsOf(s, "buildings", "buildings");
+  if (!Array.isArray(limits) || limits.length !== current.length) {
+    errors.limits = "Enter a new building limit for each building";
+    return { errors };
+  }
+  const changes = [];
+  const buildings = current.map((b, i) => {
+    const raw = limits[i];
+    const text = typeof raw === "string" ? raw.trim() : "";
+    const limit = typeof raw === "number" ? raw : /^\$?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(text) ? num(text) : NaN;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50_000_000) {
+      errors[`limit-${i}`] = "New building limit must be a whole-dollar amount from $1 to $50,000,000";
+      return b;
+    }
+    const oldLimit = num(b.limit);
+    if (limit === oldLimit) return b;
+    changes.push({ building: i + 1, oldLimit, newLimit: limit });
+    return { ...b, limit: String(limit) };
+  });
+  if (Object.keys(errors).some((key) => key.startsWith("limit-"))) return { errors };
+  if (!changes.length) errors.limits = "Change at least one building limit";
+
+  const annualPremium = rate({ ...s, data: { ...s.data, buildings: { ...s.data.buildings, buildings } } }).totalPremium;
+  const annualPremiumChange = annualPremium - rate(s).totalPremium;
+  if (errors.effectiveDate) return { errors, annualPremiumChange };
+
+  const remainingDays = (parseIso(expiration) - date) / 86_400_000;
+  const termDays = (parseIso(expiration) - parseIso(terms.effectiveDate)) / 86_400_000;
+  const proratedCents = roundRatio(annualPremiumChange * 100 * remainingDays, termDays);
+  const [taxPct, stampPct] = TAX[primaryState(s)] ?? [0, 0];
+  const charge = (pct) => roundRatio(proratedCents * Math.round(pct * 1000), 100_000) / 100;
+  return {
+    errors, buildings,
+    endorsement: { effectiveDate, reason, changes, annualPremium, annualPremiumChange, proRataPremium: proratedCents / 100,
+      premiumTax: charge(taxPct), stampingFee: charge(stampPct) },
+    annualPremiumChange,
+  };
+}
+
 // ---------- validation and gating ----------
 const allSections = () => SCREENS.flatMap((sc) => sc.sections.map((x) => ({ ...x, screen: sc })));
 export const sectionByKey = (key) => allSections().find((x) => x.key === key);
@@ -866,7 +935,7 @@ export function evaluate(s) {
     const applies = !sc.applies || sc.applies(s);
     let complete = applies;
     for (const x of sc.sections) {
-      const errors = applies ? validateSection(x, s, r) : [];
+      const errors = applies && !s.policy ? validateSection(x, s, r) : [];
       const saved = x.auto || s.data?.[x.key] !== undefined;
       const done = applies && saved && errors.length === 0;
       sections[x.key] = { applies, saved, complete: done, errors };

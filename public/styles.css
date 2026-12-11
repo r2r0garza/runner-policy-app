@@ -65,6 +65,15 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .flash.error { color: #c62828; }
 .referrals li { margin-bottom: 12px; }
 .referrals input { padding: 5px; margin: 0 6px; }
+.policy-issue .cols { grid-template-columns: minmax(0, 1fr); }
+.policy-issue .cols > .figures:empty { display: none; }
+.endorsement { max-width: 460px; margin-top: 12px; padding: 16px; border: 1px solid #ccd3de; border-radius: 4px; }
+.endorsement h3 { margin-top: 0; }
+.endorsement .error:empty { margin: 0; }
+.endorsement :is(input, textarea)[aria-invalid=true] { border-color: #c62828; }
+.endorsement-history { margin-top: 16px; }
+.endorsement-history caption { text-align: left; font-weight: 700; margin-bottom: 4px; }
+.endorsement-history td { overflow-wrap: anywhere; }
 @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
 .submission-heading, .notes-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .submission-heading button { flex: none; }

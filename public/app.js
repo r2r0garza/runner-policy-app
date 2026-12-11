@@ -16,7 +16,7 @@ async function api(method, path, body) {
   const res = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== "/api/login") { me = null; renderLogin(); throw new Error("signed out"); }
-  if (!res.ok) throw Object.assign(new Error(data.error ?? `HTTP ${res.status}`), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(data.error ?? `HTTP ${res.status}`), { status: res.status, errors: data.errors });
   return data;
 }
 const go = (path) => { history.pushState(null, "", path); route(); };
@@ -107,7 +107,7 @@ function defaults(section) {
   }
   return v;
 }
-const draftOf = (section) => (drafts[section.key] ??= clone(sub.data[section.key] ?? defaults(section)));
+const draftOf = (section) => sub.policy ? sub.data[section.key] ?? defaults(section) : (drafts[section.key] ??= clone(sub.data[section.key] ?? defaults(section)));
 const withDraft = (section) => (section.auto ? sub : { ...sub, data: { ...sub.data, [section.key]: draftOf(section) } });
 
 function renderSubmission(screen, section) {
@@ -152,6 +152,7 @@ function renderPanel(screen, section, focusId) {
   const errors = showErrors[section.key] || section.auto ? ev.sections[section.key].errors : [];
   const byPath = Object.fromEntries(errors.map(([p, m]) => [p, m]));
   const bound = !!sub.policy;
+  panel.classList.toggle("policy-issue", bound && section.key === "issue");
   panel.innerHTML = `<h2>${esc(section.title)}</h2>
   ${section.help ? `<p class="help">${esc(section.help)}</p>` : ""}
   ${errors.length && !section.auto ? `<div role="alert" class="summary"><p>Fix ${errors.length} problem${errors.length > 1 ? "s" : ""} on this tab:</p><ul>${errors.map(([, m]) => `<li>${esc(m)}</li>`).join("")}</ul></div>` : ""}
@@ -247,7 +248,7 @@ function autoBody(section, s, ev, errors) {
   const problems = errors.length ? `<div role="alert" class="summary"><ul>${errors.map(([, m]) => `<li>${esc(m)}</li>`).join("")}</ul></div>` : "";
   if (section.key === "quote") {
     const q = sub.quote;
-    return `${problems}${q ? `<p>Quote <strong>${q.number}</strong> generated ${new Date(q.at).toLocaleString("en-US")}: total premium ${L.fmtMoney(q.totalPremium, true)}, total payable ${L.fmtMoney(q.totalPayable)}.</p>` : `<p>No quote yet.</p>`}
+    return `${problems}${q ? `<p>${sub.policy?.endorsements.length ? "Original quote" : "Quote"} <strong>${q.number}</strong> generated ${new Date(q.at).toLocaleString("en-US")}: total premium ${L.fmtMoney(q.totalPremium, true)}, total payable ${L.fmtMoney(q.totalPayable)}.</p>` : `<p>No quote yet.</p>`}
     ${sub.policy ? "" : `<button type="button" id="quote">${q ? "Generate quote again" : "Generate quote"}</button>`}`;
   }
   if (section.key === "referrals") {
@@ -259,12 +260,124 @@ function autoBody(section, s, ev, errors) {
         : `<p>Awaiting underwriter approval</p>`}</li>`).join("")}</ul>`;
   }
   if (section.key === "issue") {
-    if (sub.policy) return `<p role="status">Policy <strong>${sub.policy.number}</strong> was bound by ${esc(sub.policy.by)} on ${new Date(sub.policy.at).toLocaleString("en-US")}.</p>`;
+    if (sub.policy) return `<p>Policy <strong>${sub.policy.number}</strong> was bound by ${esc(sub.policy.by)} on ${new Date(sub.policy.at).toLocaleString("en-US")}.</p>
+    <p>Current annual premium: <strong>${L.fmtMoney(ev.rating.totalPremium, true)}</strong></p>
+    ${me.role === "underwriter" ? endorsementForm(s) : ""}${endorsementHistory(s.policy.endorsements)}`;
     const blockers = L.bindBlockers(sub);
     return `${blockers.length ? `<p>Before binding:</p><ul>${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : `<p>Everything is ready to bind.</p>`}
     <button type="button" id="bind"${blockers.length ? " disabled" : ""}>Bind policy</button>`;
   }
   return problems;
+}
+
+function endorsementForm(s) {
+  return `<button type="button" id="endorse-policy" aria-controls="endorsement" aria-expanded="false">Endorse policy</button>
+    <form id="endorsement" class="endorsement" aria-labelledby="endorsement-title" hidden novalidate>
+      <h3 id="endorsement-title">Endorsement</h3>
+      <fieldset class="field table-field" aria-describedby="endorsement-error-limits">
+        <legend>Building limits</legend>
+        ${s.data.buildings.buildings.map((b, i) => `<div class="field">
+          <label for="endorsement-limit-${i}">New building limit — Building ${i + 1}</label>
+          <p class="help" id="endorsement-current-${i}">Current limit: ${L.fmtMoney(L.num(b.limit), Number.isInteger(L.num(b.limit)))}</p>
+          <span class="affix"><span aria-hidden="true">$</span><input type="text" inputmode="numeric" data-endorsement-limit id="endorsement-limit-${i}" value="${esc(L.num(b.limit))}" aria-describedby="endorsement-current-${i} endorsement-error-limit-${i}"></span>
+          <p class="error" id="endorsement-error-limit-${i}"></p>
+        </div>`).join("")}
+        <p class="error" id="endorsement-error-limits"></p>
+      </fieldset>
+      <div class="field"><label for="endorsement-date">Endorsement effective date</label>
+        <input id="endorsement-date" name="effectiveDate" type="date" required aria-describedby="endorsement-error-effectiveDate">
+        <p class="error" id="endorsement-error-effectiveDate"></p></div>
+      <div class="field"><label for="endorsement-reason">Reason</label>
+        <textarea id="endorsement-reason" name="reason" rows="3" required aria-describedby="endorsement-reason-help endorsement-error-reason"></textarea>
+        <p class="help" id="endorsement-reason-help">Enter 5 to 500 characters.</p>
+        <p class="error" id="endorsement-error-reason"></p></div>
+      <div class="figures" role="status" aria-atomic="true"><dl id="endorsement-preview"></dl></div>
+      <p class="error" role="alert" id="endorsement-alert"></p>
+      <div class="actions"><button>Issue endorsement</button><button type="button" id="cancel-endorsement" class="secondary">Cancel</button></div>
+    </form>`;
+}
+
+function endorsementHistory(history) {
+  const money = (value) => L.fmtMoney(value, Number.isInteger(value));
+  return `<div class="scroll endorsement-history"><table class="grid">
+    <caption>Endorsement history</caption><thead><tr>${["Number", "Effective date", "Reason", "Building limit changes", "Pro-rata premium", "Taxes", "Issued by", "Issued at"].map((heading) => `<th scope="col">${heading}</th>`).join("")}</tr></thead>
+    <tbody>${history.map((e) => `<tr><th scope="row">${esc(e.number)}</th><td>${L.fmtDate(e.effectiveDate)}</td><td>${esc(e.reason)}</td>
+      <td>${e.changes.map((b) => `Building ${b.building}: ${money(b.oldLimit)} to ${money(b.newLimit)}`).join("<br>")}</td>
+      <td>${L.fmtMoney(e.proRataPremium)}</td><td>Premium tax: ${L.fmtMoney(e.premiumTax)}<br>Stamping fee: ${L.fmtMoney(e.stampingFee)}</td>
+      <td>${esc(e.by)}</td><td><time datetime="${esc(e.at)}">${new Date(e.at).toLocaleString("en-US")}</time></td></tr>`).join("") || `<tr><td colspan="8">No endorsements have been issued.</td></tr>`}</tbody>
+  </table></div>`;
+}
+
+function wireEndorsement(onIssued) {
+  const form = document.getElementById("endorsement");
+  if (!form) return;
+  const policy = sub;
+  const open = document.getElementById("endorse-policy");
+  const cancel = document.getElementById("cancel-endorsement");
+  const issue = form.querySelector("button:not([type])");
+  const date = form.elements.effectiveDate;
+  const reason = form.elements.reason;
+  const limits = [...form.querySelectorAll("[data-endorsement-limit]")];
+  const preview = document.getElementById("endorsement-preview");
+  const alert = document.getElementById("endorsement-alert");
+  const fields = { effectiveDate: date, reason, limits: form.querySelector("fieldset"), ...Object.fromEntries(limits.map((el, i) => [`limit-${i}`, el])) };
+  const input = () => ({ effectiveDate: date.value, reason: reason.value, limits: limits.map((el) => el.value), version: policy.policy.endorsements.length });
+  const showErrors = (errors, message = "") => {
+    for (const [key, el] of Object.entries(fields)) {
+      form.querySelector(`#endorsement-error-${key}`).textContent = errors[key] ?? "";
+      if (errors[key]) el.setAttribute("aria-invalid", "true");
+      else el.removeAttribute("aria-invalid");
+    }
+    alert.textContent = message || Object.values(errors).join(". ");
+  };
+  const update = () => {
+    const { annualPremiumChange, endorsement } = L.calculateEndorsement(policy, input());
+    const figures = [["Annual premium change", annualPremiumChange], ["Pro-rata premium", endorsement?.proRataPremium],
+      ["Premium tax", endorsement?.premiumTax], ["Stamping fee", endorsement?.stampingFee]];
+    const html = figures.map(([label, amount]) => `<div><dt>${label}</dt><dd>${amount == null ? "—" : L.fmtMoney(amount)}</dd></div>`).join("");
+    if (preview.innerHTML !== html) preview.innerHTML = html;
+  };
+  open.addEventListener("click", () => {
+    if (!form.hidden) return;
+    form.hidden = false;
+    open.setAttribute("aria-expanded", "true");
+    update();
+    limits[0]?.focus();
+  });
+  cancel.addEventListener("click", () => {
+    form.reset();
+    showErrors({});
+    form.hidden = true;
+    open.setAttribute("aria-expanded", "false");
+    open.focus();
+  });
+  form.addEventListener("input", update);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (issue.disabled) return;
+    const data = input();
+    const { errors } = L.calculateEndorsement(policy, data);
+    const [first] = Object.keys(errors);
+    if (first) {
+      showErrors(errors);
+      (first === "limits" ? limits[0] : fields[first])?.focus();
+      return;
+    }
+    showErrors({});
+    for (const el of [issue, cancel, date, reason, ...limits]) el.disabled = true;
+    try {
+      const updated = await api("POST", `/api/submissions/${policy.id}/endorsements`, data);
+      if (sub?.id === policy.id) {
+        sub = updated;
+        if (form.isConnected) onIssued(updated.policy.endorsements[0].number);
+        else route();
+      }
+    } catch (error) {
+      if (form.isConnected) showErrors(error.errors ?? {}, error.errors ? "" : error.message);
+    } finally {
+      for (const el of [issue, cancel, date, reason, ...limits]) el.disabled = false;
+    }
+  });
 }
 
 // ---------- events ----------
@@ -287,6 +400,11 @@ function formatMoney(el) {
 }
 
 function wirePanel(screen, section) {
+  if (section.key === "issue") wireEndorsement((number) => {
+    renderSubmission(screen, section);
+    document.getElementById("flash").textContent = `Endorsement ${number} issued`;
+    document.getElementById("endorse-policy").focus();
+  });
   const form = document.getElementById("form");
   const refreshFigures = () => {
     const s = withDraft(section);
